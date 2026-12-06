@@ -4,13 +4,14 @@
 
 ## 功能概览
 
-- 比较两个样本（baseline vs comparison）的基因型差异
-- 染色体级别的变异位点可视化（矩形 + 垂直线段）
+- 比较两个样本（baseline vs comparison）的基因型差异，输入可以是 VCF 或 GATK VariantsToTable 导出的表
+- 染色体级别的变异位点可视化（矩形 + 垂直线段），纯合差异与杂合差异用两种颜色区分
 - 支持 PDF / PNG / JPEG / SVG 输出
 - 可选生成 SNP 密度图（`--density`，脚本自绘，无需额外包）
 - 支持纯合子过滤、单倍体/多倍体基因型
 - 交互式参数引导模式（`-I`）
 - 染色体自然排序（Chr1, Chr2, ..., Chr10, X, Y, MT），Chr1 在最上方
+- 同一脚本的 VCF 模式：直接从 VCF 识别渗入片段并区分杂合/纯合（见下文「渗入片段识别」）
 
 ## 安装
 
@@ -22,19 +23,35 @@
   - `optparse`
   - `data.table`
   - `R.utils`（仅在读取 gzip 压缩输入时需要）
+  - `vcfR`（只在读 VCF 时加载，差异图模式不需要）
 - GATK（用于将 VCF 转换为制表符分隔格式）
 
 ### 安装 R 包
 
 ```r
 install.packages(c("ggplot2", "optparse", "data.table"))
+install.packages("BiocManager"); BiocManager::install("vcfR")   # 读 VCF 时需要
 # 可选
 install.packages("R.utils")  # 用于读取 .gz 输入
 ```
 
+## 读 VCF 的速度
+
+`.vcf.gz` 默认用 vcfR 读取；基因型列在 `FORMAT` 全文件一致时用一次 `tstrsplit` 切分，开发机上的历史测量约为 2 秒/四百万条记录，`extract.gt()` 约为 16 秒。`FORMAT` 逐条变化时回退到 `extract.gt()`；`--engine datatable` 遇到逐条变化的 `FORMAT` 会自动回退到 vcfR。
+
+未压缩 VCF 且文件大于 300 MB 时改用 `data.table::fread` 读取；`.vcf.gz` 要走上这条路径需要安装 `R.utils`（`install.packages("R.utils")`），否则 `fread()` 无法直接读 gz。
+
 ## 工作流程
 
-### 第 1 步：将 VCF 转换为制表符格式
+### 方式一：直接读 VCF
+
+```bash
+Rscript vcf_difplot.R -i samples.vcf.gz -b sample1 -c sample2 -o variant_plot.pdf
+```
+
+给了 `-b`/`-c`（或 `-B`/`-C`）就按差异位点模式读 VCF；不给样本、改给 `--line/--parent` 则走渗入区间模式，`--mode diff|introgression` 可以强制。VCF 的基因型在这条路径上会先换算成等位基因串（`0/1` → `A/T`），`LEN_DIFF` 的口径与制表符输入一致。注意 VCF 路径默认额外应用 `FILTER=PASS`、DP/GQ 和自动深度上限；制表符路径不读取这些字段。需要让两条路径的位点集合一致时，加 `--no_pass_only --min_dp 0 --max_dp 0 --min_gq 0`。
+
+### 方式二：先用 GATK 转表，再画
 
 ```bash
 gatk VariantsToTable \
@@ -48,7 +65,7 @@ gatk VariantsToTable \
 - `POS`：位置
 - `sampleID.GT`：每个样本的基因型列（如 `sample1.GT`、`sample2.GT`）
 
-### 第 2 步：绘制变异位点图
+### 画图
 
 ```bash
 Rscript vcf_difplot.R -i output.table -b sample1 -c sample2 -o variant_plot.pdf
@@ -60,7 +77,7 @@ Rscript vcf_difplot.R -i output.table -b sample1 -c sample2 -o variant_plot.pdf
 
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
-| `-i, --input` | FILE | （必填） | 输入的制表符分隔文件（GATK VariantsToTable 输出） |
+| `-i, --input` | FILE | （必填） | 输入文件：VCF（`.vcf`/`.vcf.gz`）或 GATK VariantsToTable 导出的制表符文件 |
 | `-o, --output` | FILE | `variant_plot.pdf` | 输出图文件。支持 pdf / png / jpg / svg，格式由扩展名决定 |
 | `-I, --interactive` | 开关 | 关闭 | 交互式模式：逐项提示输入参数（忽略其他所有命令行参数） |
 
@@ -93,7 +110,7 @@ Rscript vcf_difplot.R -i output.table -b sample1 -c sample2 -o variant_plot.pdf
 
 ### 配色方案
 
-内置 7 套科研风格配色，用 `--preset` 选择（默认 `nature`）。用 `--list_presets` 查看全部。
+内置 7 套科研风格配色，用 `--preset` 选择（默认 `nature`）。用 `--list_presets` 查看全部。差异位点按合子性分两类着色：纯合差异取预设的强调色（`segment`），杂合差异取预设的次色（`palettes[1]`），可用 `--homDiffColor`、`--hetDiffColor` 单独覆盖，`--diffZygosity hom|het|both` 只看某一类。
 
 | 预设 | 风格 | 线段色 | 边框色 |
 |------|------|--------|--------|
@@ -115,13 +132,16 @@ Rscript vcf_difplot.R --list_presets        # 查看所有配色
 | 参数 | 类型 | 默认值 | 说明 |
 |------|------|--------|------|
 | `--preset` | NAME | `nature` | 配色预设（见上表） |
-| `--segmentColor` | COLOR | 取自 preset | 变异位点线段颜色，覆盖 preset |
+| `--segmentColor` | COLOR | 取自 preset | 变异位点线段颜色，覆盖 preset；纯合差异默认继承此色 |
 | `--segmentSize` | NUM | `0.05` | 变异位点线段粗细 |
 | `--segmentAlpha` | NUM | `0.6` | 变异位点线段透明度（0-1，0 全透明，1 不透明） |
+| `--homDiffColor` | COLOR | 继承 `--segmentColor` | 纯合差异颜色 |
+| `--hetDiffColor` | COLOR | preset 次色 | 杂合差异颜色 |
+| `--diffZygosity` | `both` / `hom` / `het` | `both` | 只绘制并输出某一类差异 |
 | `--chrBorderColor` | COLOR | 取自 preset | 染色体矩形边框颜色，覆盖 preset |
 | `--chrBorderSize` | NUM | `0.3` | 染色体矩形边框粗细 |
 
-所有颜色参数接受大小写不敏感的 R 颜色名（如 `red`、`DarkBlue`）或 hex 代码。单独指定 `--segmentColor` / `--chrBorderColor` 时，只覆盖该项，其余仍取 preset。
+所有颜色参数接受大小写不敏感的 R 颜色名（如 `red`、`DarkBlue`）或 hex 代码。单独指定 `--segmentColor` / `--homDiffColor` / `--hetDiffColor` / `--chrBorderColor` 时，只覆盖该项，其余仍取 preset。
 
 ### 输出表格
 
@@ -130,19 +150,20 @@ Rscript vcf_difplot.R --list_presets        # 查看所有配色
 | `--output_table` | FILE | 无 | 将差异位点及其基因型写入制表符文件，按基因组坐标排序 |
 | `--table_min_len_diff` | INT | 无（保留全部） | 只写入 `LEN_DIFF >= N` 的行；`1` 剔除等长替换（SNP 与等长 indel） |
 
-输出 5 列：`CHROM`、`POS`、`<基线样本>.GT`、`<比对样本>.GT`、`LEN_DIFF`。
+输出 6 列：`CHROM`、`POS`、`<基线样本>.GT`、`<比对样本>.GT`、`LEN_DIFF`、`DIFF_CLASS`。`DIFF_CLASS` 取 `HOM`（两样本都纯合且等位基因不同）或 `HET`（至少一方杂合）。
 
 ```tsv
-CHROM	POS	sample1.GT	sample2.GT	LEN_DIFF
-chr1	100000	A	A/T	0
-chr1	500000	G	T	0
-chr1	1000000	GTTTTT	G	5
+CHROM	POS	sample1.GT	sample2.GT	LEN_DIFF	DIFF_CLASS
+chr1	100000	A	A/T	0	HET
+chr1	500000	G	T	0	HOM
+chr1	1000000	GTTTTT	G	5	HOM
 ```
 
 | 列 | 说明 |
 |---|---|
 | `<样本>.GT` | **纯合基因型折叠为单等位基因**（`A/A` → `A`，`GTTTTT\|GTTTTT` → `GTTTTT`）；杂合/多等位保留原样（`A/ATTT`） |
-| `LEN_DIFF` | 两样本等位基因长度的绝对差值（bp）；`0` 表示等长替换 |
+| `LEN_DIFF` | 两样本最长等位基因长度的绝对差值（bp）；`0` 表示等长替换 |
+| `DIFF_CLASS` | `HOM` = 双样本纯合但等位基因不同；`HET` = 至少一方为杂合 |
 
 基因型以**等位基因序列**表示（`A`、`GTTTTT`），而非 VCF 的 `0/0` 数字索引。
 启用 `--baseHetcheck` / `--copHetcheck` 后两侧均为纯合子，因此 GT 列只有一个等位基因。
@@ -196,7 +217,7 @@ Rscript vcf_difplot.R -I
 
 交互式模式会逐项提示输入每个参数，必填项循环直到输入有效值，可选项按回车使用默认值。结束后会打印等价的非交互命令，方便下次直接复用。
 
-在 Unix + bash + TTY 环境下支持 Tab 文件补全和方向键历史；其他环境（Windows、管道、CI）自动降级为普通行读取。
+在 Unix + bash + TTY 环境下支持 Tab 文件补全和方向键历史；其他环境（Windows、管道、CI）请直接用非交互命令行。`-I` 只用于差异位点模式，运行时忽略其他命令行参数；渗入模式请从命令行调用。
 
 ## 基因型处理规则
 
@@ -256,8 +277,10 @@ C_out = C_seg × (1 - (1-a)^n) + C_bg × (1-a)^n
 | 数据规模 | 线段数 | 合并后 | PDF 大小 |
 |---|---|---|---|
 | 300 万变异（全基因组） | 2,239,771 | 8,289 | 3.45 MB → 32 KB |
-| 53 万 SNP | 531,983 | 8,003 | 788 KB → 59 KB |
+| 53 万 SNP（`example/snp_diff_positions.tsv`） | 531,983 | 21,159 | 453 KB → 109 KB |
 | 11 万 INDEL | 112,704 | 7,404 | 354 KB → 54 KB |
+
+53 万 SNP 一行由 3.0.1 在 12 × 7 in 图幅下测得，输入为仓库内的 `example/snp_diff_positions.tsv`；合并前的数值取自关闭合并步骤的同一版本脚本。另外两行是 3.0.1 之前版本的测量值，输入数据未随仓库提供，未按 3.0.1 重测。
 
 `--output_table` 输出的位点表**不受合并影响**，仍然包含全部位点。
 
@@ -270,6 +293,113 @@ C_out = C_seg × (1 - (1-a)^n) + C_bg × (1-a)^n
 
 启用 `--density` 时额外输出 SNP 密度图。
 
+## 渗入片段识别与绘制（--mode introgression）
+
+同一个脚本的第二种模式回答另一个问题：「这条染色体哪一段来自供体亲本、这一段是纯合还是杂合」。给它一个 VCF（`-i x.vcf`/`x.vcf.gz`，扩展名自动切换模式，也可用 `--mode introgression` 显式指定），它按亲本基因型挑出信息位点，把每条染色体切成「轮回亲本背景 / 杂合供体区段 / 纯合供体区段」三类并绘图；绘图沿用差异图的配色预设、线宽与版面。
+
+差异图模式（默认，读 `gatk VariantsToTable` 的制表符文件）保持不变，两条路径共用一套绘图参数。
+
+### 输入要求
+
+- VCF（`.vcf` 或 `.vcf.gz`），至少包含一个检测材料和一个轮回亲本（`--parent`）
+- 再提供供体亲本（`--donor`）会提高置信度：此时只有「两个亲本都纯合且等位基因不同」的位点才进入计算；只给轮回亲本时，用「该亲本纯合」的位点
+- FORMAT 中带 DP、GQ 时用于逐基因型过滤；缺这两项时自动跳过对应过滤
+- 多等位、Indel 默认剔除（`--allow_multi`、`--keep_indel` 可放开）
+- 渗入模式按二倍体基因型计算；单倍体、多倍体或含缺失等位基因的位点记为缺失，不进入剂量
+
+### 快速开始
+
+```bash
+# 回交渗入系：轮回亲本 RP，供体亲本 DP，BC3F2 世代
+Rscript vcf_difplot.R \
+  -i pop.vcf.gz --line L1,L2,L3 --parent RP --donor DP \
+  --generation BC3F2 \
+  -o introgression.pdf --output_table introgression.tsv
+
+# 只给轮回亲本（单亲本模式）
+Rscript vcf_difplot.R -i pop.vcf.gz --line L1 --parent RP \
+  --generation F5 -o il.pdf
+
+# 大文件用 data.table 快路径读 VCF
+Rscript vcf_difplot.R -i big.vcf.gz --line L1 --parent RP --engine datatable -o il.pdf
+```
+
+### 参数
+
+#### 样本与世代
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `-i, --input` | 必填 | 输入 VCF（支持 `.gz`） |
+| `--line` | 必填 | 检测材料名，多个用逗号分隔 |
+| `-p, --parent` | 必填 | 轮回亲本名 |
+| `-d, --donor` | 无 | 供体亲本名（可选，给了置信度更高） |
+| `--generation` | `auto` | 世代。`auto` 由数据估计：供体携带位点中杂合与纯合的比例决定自交代数，无纯合供体位点则判为回交。也可手写 `F2`/`F5`/`BC2`/`BC3F2` |
+| `--method` | `hmm` | 识别方法：`hmm`（后验解码）、`viterbi`、`window`、`run` |
+| `--min_diag` | `50` | 单个株系诊断位点少于此数时给出警告 |
+
+#### VCF 解析与过滤
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--engine` | `auto` | `vcfr`（默认小于 300 MB）、`datatable`、`auto` |
+| `--chrom` | 全部 | 只分析指定染色体，逗号分隔 |
+| `--pass_only` / `--no_pass_only` | 开 | 只保留 `FILTER=PASS` |
+| `--min_qual` | `0` | 记录级 QUAL 下限 |
+| `--min_gq` | `20` | 逐基因型 GQ 下限 |
+| `--min_dp` / `--max_dp` | 自动 | 逐基因型深度下限与上限；默认取深度中位数的一半（限制在 5–10）与三倍（不低于 60） |
+| `--max_missing` | `0.3` | 亲本样本的基因型缺失率上限；检测材料的缺失交给模型处理 |
+| `--thin` | `0` | 按 bp 抽稀，保留每 N bp 一个位点 |
+| `--keep_indel` / `--allow_multi` | 关 | 允许 Indel / 多等位位点 |
+
+#### 识别方法与区段后处理
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--error` | 自动 | HMM 发射矩阵的基因型错误率；默认取轮回亲本的杂合判读比例（自交系本应全纯合，杂合判读即错误率） |
+| `--recomb` | `1e-8` | 每 bp 的重组率（Morgan/bp，`1e-8` ≈ 1 cM/Mb）；按物种替换 |
+| `--post_thresh` | `0.85` | 后验概率低于此值的位点不参与区段（仅 `hmm`） |
+| `--share` | `auto` | 单亲本模式下「供体与轮回亲本携带同一等位基因」的比例。不设此项时，块内共享位点会被当成背景证据，把整块切成碎片；`auto` 从数据估计，`0` 关闭 |
+| `--window` / `--win_step` | `1e6` / 同窗口 | 滑窗宽度与步长（仅 `window`） |
+| `--win_lo` / `--win_hi` | `0.5` / `1.5` | 窗口平均供体剂量阈值（仅 `window`） |
+| `--min_markers` | `10` | 一个区段至少需要的诊断位点数 |
+| `--min_len` | `1e5` | 区段最短长度（bp） |
+| `--min_density` | 自动 | 区段内每 Mb 的最少诊断位点数；默认取全基因组诊断位点密度的十分之一 |
+| `--max_gap` | `1e6` | 一个区段可以跨过的最大无标记间隔（bp） |
+| `--fill_gap` | 自动 | 间隔小于此长度（bp）的相邻同类区段合并成一块。默认取「同类区段之间最大的数据缺口」（上限 1 Mb）：缺口内位点稀少说明是数据空洞，可以跨过；手写 `0` 则保持原样 |
+
+#### 输出与样式
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `-o, --output` | `variant_plot.pdf` | 主图；格式由扩展名决定 |
+| `--output_table` | 无 | 区段表（TSV） |
+| `--marker_table` | 无 | 逐位点供体剂量表（TSV，列为 `SAMPLE CHROM POS DONOR_DOSE`，大） |
+| `--unit` | `1e6` | x 轴单位除数 |
+| `--preset` | `nature` | 配色：`nature`、`science`、`lancet`、`okabe_ito`、`viridis`、`grayscale`、`classic` |
+| `--hetColor` / `--homoColor` / `--chrBorderColor` / `--chrBodyColor` | 取自 preset / `lightgray` | 单独覆盖颜色 |
+| `--width` / `--height` / `--dpi` | `12` / 自动 / `300` | 图幅与分辨率 |
+| `--title` | 自动 | 图标题 |
+| `--list_presets` / `--version` | — | 查看配色 / 版本 |
+
+### 输出
+
+图中每条「检测材料 × 染色体」占一行：灰色为主体（轮回亲本背景），强调色为杂合供体区段，边框色为纯合供体区段；多样本时各样本之间画一条深色分隔线。区段表列：
+
+| 列 | 说明 |
+|---|---|
+| `SAMPLE` / `CHROM` / `START` / `END` | 样本、染色体、区段起止（bp，边界取相邻标记的中点） |
+| `LENGTH` | 区段长度（bp） |
+| `CLASS_LABEL` | `HET`（杂合供体区段）或 `HOM`（纯合供体区段） |
+| `N_MARKERS` | 支持该区段的诊断位点数 |
+| `MEAN_DOSE` | 区内平均供体剂量（0/1/2 尺度） |
+| `HET_FRAC` | 区内杂合位点的占比（`--fill_gap` 合并后用于判断整块以杂合还是纯合为主） |
+| `MAX_POST` | 区内最大后验概率（`hmm` 方法；其余方法为空） |
+
+### 方法说明与选型依据
+
+四种方法（游程法、滑窗法、HMM-Viterbi、HMM-后验）的实现、转移矩阵推导、参数比较与基准结果见 [docs/introgression_methods.md](docs/introgression_methods.md)；模拟家系上的验证（含与真值的精确率 / 召回率）见 [example/README.md](example/README.md) 的「渗入区间示例」一节。
+
 ## 示例结果
 
 `example/` 目录是一套完整的实测输出（两个样本 SNP / INDEL 差异位点图）：
@@ -281,8 +411,10 @@ C_out = C_seg × (1 - (1-a)^n) + C_bg × (1-a)^n
 | `indel_sampleA_vs_sampleB_homo.pdf` | INDEL 差异位置图（112,704 个差异位点） |
 | `indel_sampleA_vs_sampleB_homo_density.pdf` | INDEL 密度图 |
 | `*.png` | 上述 PDF 的 PNG 预览 |
-| `snp_diff_positions.tsv` | SNP 差异位点明细（531,983 行，5 列） |
+| `snp_diff_positions.tsv` | SNP 差异位点明细（531,983 行，6 列） |
 | `README.md` | 该示例的生成参数与结果说明 |
+
+SNP 图与明细表已按 3.0.1 的 `DIFF_CLASS` 图例重新生成；INDEL 输入的中间表未保留，INDEL 图仍为 2.x 产物。
 
 SNP 位置图预览：
 
@@ -291,6 +423,19 @@ SNP 位置图预览：
 SNP 密度图预览：
 
 ![SNP 密度图](example/snp_sampleA_vs_sampleB_homo_density.png)
+
+渗入片段识别示例（真实水稻标记位点上的 BC1F3 模拟家系，8 个株系，已知真值；输出在 `example/`）：
+
+| 文件 | 说明 |
+|---|---|
+| `example/il_segments.pdf` / `.png` | 渗入片段图（8 株系 × 14 条染色体） |
+| `example/il_segments.tsv` | 识别结果（128 段） |
+| `example/il_segments.truth.tsv` | 模拟真值区段表（134 段） |
+| `example/README.md` | 复现命令、模拟参数、逐株系结果与表头解释 |
+
+模拟家系本身是本地开发样本，未随仓库提交；`example/README.md` 的命令以 `IL_FAMILY.vcf.gz` 指代该输入。
+
+![渗入片段图](example/il_segments.png)
 
 ## 错误校验
 

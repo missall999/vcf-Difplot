@@ -8,3 +8,10 @@ test_data/
 ~$*
 .Rhistory
 .RData
+
+# 运行产物与中间数据（体积大，不提交）
+test_runs/
+# 模拟家系 VCF 等本地开发数据；示例结果已归入 example/
+example_introgression/
+.tmp-*
+*.tmp
